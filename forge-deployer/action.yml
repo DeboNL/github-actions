@@ -60,11 +60,14 @@ runs:
         fi
 
         echo "SITE_URL=https://forge.laravel.com/api/orgs/$FORGE_ORGANIZATION/servers/$forge_server_id/sites/$forge_site_id" >> "$GITHUB_ENV"
+        # GET only exists on the org-level route, not on the server-level one
+        echo "SITE_GET_URL=https://forge.laravel.com/api/orgs/$FORGE_ORGANIZATION/sites/$forge_site_id" >> "$GITHUB_ENV"
 
     - name: Update Forge's branch to the proper tag
       shell: bash
       env:
         FORGE_API_TOKEN: ${{ inputs.apiToken }}
+        TAG: ${{ github.event.release.tag_name }}
       run: |
         curl \
           --fail-with-body --show-error \
@@ -72,12 +75,41 @@ runs:
           --header "Authorization: Bearer $FORGE_API_TOKEN" \
           --header "Accept: application/json" \
           --header "Content-Type: application/json" \
-          --data "$(jq -n --arg tag "${{ github.event.release.tag_name }}" '{repository_branch: $tag}')" \
+          --data "$(jq -n --arg tag "$TAG" '{repository_branch: $tag}')" \
           "$SITE_URL"
 
-    - name: Give Forge a moment to process
+    - name: Wait until Forge reports '${{ github.event.release.tag_name }}' as the branch
       shell: bash
-      run: sleep 3
+      env:
+        FORGE_API_TOKEN: ${{ inputs.apiToken }}
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        timeout=10
+        interval=1
+        elapsed=0
+
+        while (( elapsed < timeout )); do
+          response="$(curl \
+            --silent --show-error --fail-with-body \
+            --header "Authorization: Bearer $FORGE_API_TOKEN" \
+            --header "Accept: application/json" \
+            "$SITE_GET_URL")" || { echo "GET site failed: $response"; exit 1; }
+
+          branch="$(jq -r '.data.attributes.repository.branch // empty' <<< "$response")"
+          status="$(jq -r '.data.attributes.repository.status // empty' <<< "$response")"
+
+          if [[ "$branch" == "$TAG" && "$status" == "installed" ]]; then
+            echo "Forge reports branch '$branch' (status: $status) after ${elapsed}s"
+            exit 0
+          fi
+
+          echo "Forge reports branch '${branch:-<none>}' (status: ${status:-<none>}), waiting..."
+          sleep "$interval"
+          (( elapsed += interval ))
+        done
+
+        echo "Timed out after ${timeout}s waiting for Forge to switch to '$TAG'"
+        exit 1
 
     - name: Trigger Forge deployment for '${{ github.event.release.tag_name }}' to ${{ github.event.release.prerelease && 'STAGING' || 'PRODUCTION' }}
       shell: bash
